@@ -1,0 +1,40 @@
+# ============== ESP-IDF 编译输出 ==============
+build/
+build_*/
+sdkconfig.old
+
+# ESP-IDF 组件管理器
+managed_components/
+dependencies.lock
+
+# ============== 编译器/IDE 缓存 ==============
+.vscode/.clangd
+.vscode/compile_commands.json
+.clangd
+.cache/
+.idea/
+*.swp
+*.swo
+
+# ============== Python 缓存 ==============
+__pycache__/
+*.pyc
+*.pyo
+tools/__pycache__/
+
+# ============== 日志文件 ==============
+*.log
+build_log.txt
+build_output.txt
+debug.log
+
+# ============== 系统文件 ==============
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ============== 临时文件 ==============
+*.tmp
+*.bak
+*.old
+*~

@@ -1,0 +1,19 @@
+idf_component_register(
+    SRCS 
+        "hardware_config.cpp"
+        "motor_config.cpp"
+        "DengFOC.cpp" 
+        "pid.cpp" 
+        "lowpass_filter.cpp" 
+        "InlineCurrent.cpp" 
+        "MXLEMMINGObserver.cpp" 
+        "OneButton.cpp"
+        "main.cpp"
+    INCLUDE_DIRS 
+        "."
+    REQUIRES 
+        driver
+        esp_common
+        esp_timer
+        esp_adc
+)

@@ -1,0 +1,28 @@
+{
+  "idf.currentSetup": "j:\\AppData\\EspIDF\\ESP\\v5.3\\esp-idf",
+  "idf.customExtraVars": {
+    "IDF_TARGET": "esp32"
+  },
+  "clangd.path": "J:\\AppData\\EspIDF\\ESP\\TOOLS\\tools\\esp-clang\\esp-18.1.2_20240912\\esp-clang\\bin\\clangd.exe",
+  "clangd.arguments": [
+    "--background-index",
+    "--query-driver=**",
+    "--compile-commands-dir=j:\\Users\\Documents\\Esp\\ESP_MX_FOC\\build"
+  ],
+  "idf.openOcdConfigs": [
+    "board/esp32-wrover-kit-3.3v.cfg"
+  ],
+  "idf.flashType": "UART",
+  "idf.portWin": "COM6",
+    // 禁用 C/C++ 扩展的 IntelliSense，避免与 clangd 冲突
+  "C_Cpp.intelliSenseEngine": "disabled",
+  "C_Cpp.autocomplete": "disabled",
+  "C_Cpp.errorSquiggles": "disabled",
+  "python-envs.pythonProjects": [
+    {
+      "path": "tools/motor_debugger.py",
+      "envManager": "ms-python.python:venv",
+      "packageManager": "ms-python.python:pip"
+    }
+  ]
+}
