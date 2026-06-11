@@ -214,6 +214,35 @@ class MotorDebugger:
         ttk.Radiobutton(print_frame, text="关闭", value="off", variable=self.print_var,
                        command=self.on_print_changed).grid(row=0, column=1, padx=5)
         
+        # WiFi/BLE开关
+        ttk.Separator(control_frame, orient='horizontal').grid(row=25, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=10)
+        ttk.Label(control_frame, text="通信控制:").grid(row=26, column=0, sticky=tk.W, pady=2)
+        
+        comm_frame = ttk.Frame(control_frame)
+        comm_frame.grid(row=27, column=0, columnspan=2, sticky=tk.W, pady=5)
+        
+        # WiFi控制
+        wifi_frame = ttk.LabelFrame(comm_frame, text="WiFi", padding="3")
+        wifi_frame.grid(row=0, column=0, padx=3)
+        self.wifi_var = tk.StringVar(value="off")
+        ttk.Radiobutton(wifi_frame, text="开启", value="on", variable=self.wifi_var,
+                       command=self.on_wifi_changed).grid(row=0, column=0, padx=3)
+        ttk.Radiobutton(wifi_frame, text="关闭", value="off", variable=self.wifi_var,
+                       command=self.on_wifi_changed).grid(row=0, column=1, padx=3)
+        self.wifi_status_label = ttk.Label(wifi_frame, text="--", foreground="gray")
+        self.wifi_status_label.grid(row=1, column=0, columnspan=2, pady=2)
+        
+        # BLE控制
+        ble_frame = ttk.LabelFrame(comm_frame, text="BLE", padding="3")
+        ble_frame.grid(row=0, column=1, padx=3)
+        self.ble_var = tk.StringVar(value="off")
+        ttk.Radiobutton(ble_frame, text="开启", value="on", variable=self.ble_var,
+                       command=self.on_ble_changed).grid(row=0, column=0, padx=3)
+        ttk.Radiobutton(ble_frame, text="关闭", value="off", variable=self.ble_var,
+                       command=self.on_ble_changed).grid(row=0, column=1, padx=3)
+        self.ble_status_label = ttk.Label(ble_frame, text="--", foreground="gray")
+        self.ble_status_label.grid(row=1, column=0, columnspan=2, pady=2)
+        
         # 保存/加载配置
         ttk.Separator(control_frame, orient='horizontal').grid(row=20, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=10)
         config_frame = ttk.Frame(control_frame)
@@ -482,6 +511,16 @@ class MotorDebugger:
         state = self.print_var.get()
         self.send_command(f"print {state}")
     
+    def on_wifi_changed(self):
+        state = self.wifi_var.get()
+        self.send_command(f"wifi {state}")
+        self.wifi_status_label.config(text=f"WiFi {state}", foreground="green" if state == "on" else "gray")
+    
+    def on_ble_changed(self):
+        state = self.ble_var.get()
+        self.send_command(f"ble {state}")
+        self.ble_status_label.config(text=f"BLE {state}", foreground="green" if state == "on" else "gray")
+    
     def update_data_display(self):
         # 更新波形（每3帧更新一次，降低CPU占用）
         self.update_counter += 1
@@ -518,6 +557,8 @@ class MotorDebugger:
             'mode': self.mode_var.get(),
             'target': self.target_var.get(),
             'print_state': self.print_var.get(),
+            'wifi_state': self.wifi_var.get(),
+            'ble_state': self.ble_var.get(),
             'angle_pid': {
                 'p': self.angle_p_var.get(),
                 'i': self.angle_i_var.get(),
@@ -568,6 +609,8 @@ class MotorDebugger:
                 self.mode_var.set(config.get('mode', 'position'))
                 self.target_var.set(config.get('target', '0'))
                 self.print_var.set(config.get('print_state', 'on'))
+                self.wifi_var.set(config.get('wifi_state', 'off'))
+                self.ble_var.set(config.get('ble_state', 'off'))
                 
                 # 加载角度环PID
                 angle_pid = config.get('angle_pid', {})

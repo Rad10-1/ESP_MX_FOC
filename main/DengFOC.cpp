@@ -8,11 +8,11 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/queue.h"
+#include "wifi_control.h"
+#include "ble_control.h"
 #include "math.h"
 #include "string.h"
 #include "stdio.h"
-#include "stdarg.h"
 
 #include "lowpass_filter.h"
 #include "pid.h"
@@ -21,135 +21,59 @@
 
 static const char *TAG = "DengFOC";
 
-// ==================== 环形缓冲区配置 ====================
-#define UART_TX_BUFFER_SIZE 1024
-#define UART_TX_QUEUE_SIZE  32
+// ==================== 非阻塞串口打印 ====================
+// 设计原则：core1只做极快的队列写入，core0负责格式化+发送
+// core1: xQueueSend() -> 约几us, 仅拷贝内存
+// core0: 从队列读取 -> vsnprintf格式化 -> uart发送
 
-// 环形缓冲区结构
+#define ASYNC_TX_QUEUE_SIZE  32   // 最多缓存32条消息
+
 typedef struct {
-    char buffer[UART_TX_BUFFER_SIZE];
-    volatile uint16_t head;    // 写入位置
-    volatile uint16_t tail;    // 读取位置
-    volatile uint8_t full;    // 缓冲区满标志
-} uart_ring_buffer_t;
+    float val1;
+    float val2;
+    float val3;
+    float val4;
+} async_msg_t;
 
-static uart_ring_buffer_t tx_ring_buffer;
-static TaskHandle_t serial_tx_task_handle = NULL;
+static QueueHandle_t async_tx_queue = NULL;
+static TaskHandle_t async_tx_task_handle = NULL;
 
-// 环形缓冲区初始化
-static void ring_buffer_init(uart_ring_buffer_t *rb) {
-    memset(rb, 0, sizeof(uart_ring_buffer_t));
+// core1调用：极快，只做队列写入，不做任何格式化
+void async_print(float v1, float v2, float v3, float v4) {
+    if(async_tx_queue == NULL) return;
+    async_msg_t msg = { v1, v2, v3, v4 };
+    xQueueSend(async_tx_queue, &msg, 0);  // 非阻塞，队列满则丢弃
 }
 
-// 检查缓冲区是否为空
-static uint8_t ring_buffer_is_empty(uart_ring_buffer_t *rb) {
-    return (!rb->full && (rb->head == rb->tail));
-}
+// core0任务：负责格式化+发送（不影响FOC）
+static void async_tx_task(void *arg) {
+    char buf[128];
+    async_msg_t msg;
 
-// 检查缓冲区是否已满
-static uint8_t ring_buffer_is_full(uart_ring_buffer_t *rb) {
-    return rb->full;
-}
-
-// 写入一个字节到缓冲区（非阻塞）
-static uint8_t ring_buffer_write_byte(uart_ring_buffer_t *rb, char byte) {
-    if(rb->full) {
-        return 0;  // 缓冲区满，写入失败
-    }
-    rb->buffer[rb->head] = byte;
-    rb->head = (rb->head + 1) % UART_TX_BUFFER_SIZE;
-    if(rb->head == rb->tail) {
-        rb->full = 1;
-    }
-    return 1;
-}
-
-// 读取一个字节从缓冲区
-static uint8_t ring_buffer_read_byte(uart_ring_buffer_t *rb, char *byte) {
-    if(ring_buffer_is_empty(rb)) {
-        return 0;  // 缓冲区空，读取失败
-    }
-    *byte = rb->buffer[rb->tail];
-    rb->tail = (rb->tail + 1) % UART_TX_BUFFER_SIZE;
-    rb->full = 0;
-    return 1;
-}
-
-// 获取缓冲区可用数据长度
-static uint16_t ring_buffer_available(uart_ring_buffer_t *rb) {
-    if(rb->full) {
-        return UART_TX_BUFFER_SIZE;
-    }
-    if(rb->head >= rb->tail) {
-        return rb->head - rb->tail;
-    }
-    return UART_TX_BUFFER_SIZE - rb->tail + rb->head;
-}
-
-// 非阻塞发送字符串（写入环形缓冲区）
-static void serial_tx_puts(const char *str) {
-    if(str == NULL) return;
-    
-    while(*str) {
-        ring_buffer_write_byte(&tx_ring_buffer, *str);
-        str++;
-    }
-}
-
-// 串口发送任务（独立于主控制循环）
-static void serial_tx_task(void *pvParameters) {
-    char tx_buffer[128];
-    uint16_t available;
-    
     while(1) {
-        available = ring_buffer_available(&tx_ring_buffer);
-        
-        if(available > 0) {
-            // 读取最多127字节（留一个字节给结束符）
-            uint16_t to_read = (available > 127) ? 127 : available;
-            for(uint16_t i = 0; i < to_read; i++) {
-                if(!ring_buffer_read_byte(&tx_ring_buffer, &tx_buffer[i])) {
-                    break;
-                }
+        // 等待消息（阻塞等待不影响core1）
+        if(xQueueReceive(async_tx_queue, &msg, pdMS_TO_TICKS(100)) == pdTRUE) {
+            // 格式化在core0执行
+            int len = snprintf(buf, sizeof(buf), "%.2f,%.2f,%.2f,%.2f\n",
+                (double)msg.val1, (double)msg.val2,
+                (double)msg.val3, (double)msg.val4);
+
+            // 写入UART发送
+            if(len > 0) {
+                uart_tx_chars(UART_NUM_0, buf, len);
             }
-            tx_buffer[to_read] = '\0';
-            
-            // 发送到UART
-            uart_write_bytes(UART_NUM_0, tx_buffer, to_read);
-        } else {
-            // 缓冲区为空，短暂延时
-            vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
 }
 
-// 启动串口发送任务
-static void start_serial_tx_task(void) {
-    ring_buffer_init(&tx_ring_buffer);
-    
-    xTaskCreatePinnedToCore(
-        serial_tx_task,           // 任务函数
-        "serial_tx",              // 任务名称
-        4096,                     // 堆栈大小
-        NULL,                     // 参数
-        1,                        // 优先级（较低，不阻塞控制）
-        &serial_tx_task_handle,   // 任务句柄
-        0                         // 在核心0上运行
-    );
-    ESP_LOGI(TAG, "串口发送任务已启动");
-}
+// 启动异步打印（core0运行发送任务）
+static void async_print_init(void) {
+    async_tx_queue = xQueueCreate(ASYNC_TX_QUEUE_SIZE, sizeof(async_msg_t));
 
-// 非阻塞打印函数（格式化后写入环形缓冲区）
-void serialPrint(const char *format, ...) {
-    char buffer[256];
-    va_list args;
-    va_start(args, format);
-    int len = vsnprintf(buffer, sizeof(buffer), format, args);
-    va_end(args);
-    
-    if(len > 0 && len < sizeof(buffer)) {
-        serial_tx_puts(buffer);
-    }
+    xTaskCreatePinnedToCore(
+        async_tx_task, "async_tx",
+        2048, NULL, 1, &async_tx_task_handle, 0  // 核心0
+    );
 }
 
 // ==================== 全局变量 ====================
@@ -245,8 +169,8 @@ esp_err_t DFOC_init(float power_supply,
         return ret;
     }
 
-    // 启动独立串口发送任务（非阻塞打印）
-    start_serial_tx_task();
+    // 启动异步打印任务（核心1，不阻塞FOC控制）
+    async_print_init();
 
     ESP_LOGI(TAG, "FOC硬件初始化完成 (供电: %.1fV)", voltage_power_supply);
     ESP_LOGI(TAG, "串口命令已就绪，输入 help 或 ? 查看命令列表");
@@ -645,137 +569,158 @@ void serialReceiveUserCommand(void) {
                 len--;
             }
 
-            if(strcmp(full_command, "help") == 0 || strcmp(full_command, "?") == 0) {
-                ESP_LOGI(TAG, "========== 串口命令列表 ==========");
-                ESP_LOGI(TAG, "help / ?            - 显示帮助信息");
-                ESP_LOGI(TAG, "mode <模式>         - 设置运行模式: torque(0)/velocity(1)/position(2)/ptorque(3)");
-                ESP_LOGI(TAG, "mode                - 查询当前运行模式");
-                ESP_LOGI(TAG, "pos <数值>          - 设置目标位置 (模式2/3)");
-                ESP_LOGI(TAG, "vel <数值>          - 设置目标速度 (模式1)");
-                ESP_LOGI(TAG, "cur <数值>          - 设置目标电流 (模式0)");
-                ESP_LOGI(TAG, "<数值>              - 直接设置目标值 (根据当前模式)");
-                ESP_LOGI(TAG, "pid / pid_get       - 查看当前PID参数");
-                ESP_LOGI(TAG, "pid_angle P I D ramp limit  - 设置角度环PID参数");
-                ESP_LOGI(TAG, "pid_vel P I D ramp limit    - 设置速度环PID参数");
-                ESP_LOGI(TAG, "pid_cur P I D ramp limit    - 设置电流环PID参数");
-                ESP_LOGI(TAG, "示例:");
-                ESP_LOGI(TAG, "  pid_angle 1 0 0 100000 200");
-                ESP_LOGI(TAG, "  pid_vel 0.01 0.01 0 1000 1.0");
-                ESP_LOGI(TAG, "  pid_cur 1 100 0 100000 24");
-                ESP_LOGI(TAG, "print on / off      - 开启/关闭状态信息打印");
-                ESP_LOGI(TAG, "print               - 查询当前打印状态");
-                ESP_LOGI(TAG, "stop                - 停止电机");
-                ESP_LOGI(TAG, "==================================");
-            } else if(strncmp(full_command, "print", 5) == 0) {
-                char* arg = full_command + 5;
-                while(*arg == ' ') arg++;
-                if(strcmp(arg, "on") == 0 || strcmp(arg, "1") == 0) {
-                    setPrintEnable(1);
-                } else if(strcmp(arg, "off") == 0 || strcmp(arg, "0") == 0) {
-                    setPrintEnable(0);
-                } else if(strcmp(arg, "") == 0) {
-                    ESP_LOGI(TAG, "当前打印状态: %s", getPrintEnable() ? "开启" : "关闭");
-                } else {
-                    ESP_LOGI(TAG, "未知参数，请使用: print on / print off / print");
-                }
-            } else if(strncmp(full_command, "mode ", 5) == 0) {
-                char* mode_str = full_command + 5;
-                while(*mode_str == ' ') mode_str++;
-
-                if(strcmp(mode_str, "torque") == 0 || strcmp(mode_str, "0") == 0) {
-                    current_mode = MODE_TORQUE;
-                    ESP_LOGI(TAG, "模式切换为：力矩模式(MODE_TORQUE)");
-                } else if(strcmp(mode_str, "velocity") == 0 || strcmp(mode_str, "vel") == 0 || strcmp(mode_str, "1") == 0) {
-                    current_mode = MODE_VELOCITY;
-                    ESP_LOGI(TAG, "模式切换为：速度闭环(MODE_VELOCITY)");
-                } else if(strcmp(mode_str, "position") == 0 || strcmp(mode_str, "pos") == 0 || strcmp(mode_str, "2") == 0) {
-                    current_mode = MODE_POSITION_VELOCITY;
-                    ESP_LOGI(TAG, "模式切换为：三环模式(MODE_POSITION_VELOCITY)");
-                } else if(strcmp(mode_str, "ptorque") == 0 || strcmp(mode_str, "3") == 0) {
-                    current_mode = MODE_POSITION_TORQUE;
-                    ESP_LOGI(TAG, "模式切换为：力位模式(MODE_POSITION_TORQUE)");
-                } else {
-                    ESP_LOGI(TAG, "未知模式，请使用: mode torque/velocity/position/ptorque");
-                }
-            } else if(strncmp(full_command, "pid_angle ", 10) == 0) {
-                float p, i, d, ramp, limit;
-                int ret = sscanf(full_command + 10, "%f %f %f %f %f", &p, &i, &d, &ramp, &limit);
-                if(ret == 5) {
-                    DFOC_M0_SET_ANGLE_PID(p, i, d, ramp, limit);
-                } else {
-                    ESP_LOGI(TAG, "参数格式错误，正确格式: pid_angle P I D ramp limit");
-                    ESP_LOGI(TAG, "例如: pid_angle 1 0 0 100000 200");
-                }
-            } else if(strncmp(full_command, "pid_vel ", 8) == 0) {
-                float p, i, d, ramp, limit;
-                int ret = sscanf(full_command + 8, "%f %f %f %f %f", &p, &i, &d, &ramp, &limit);
-                if(ret == 5) {
-                    DFOC_M0_SET_VEL_PID(p, i, d, ramp, limit);
-                } else {
-                    ESP_LOGI(TAG, "参数格式错误，正确格式: pid_vel P I D ramp limit");
-                    ESP_LOGI(TAG, "例如: pid_vel 0.01 0.01 0 1000 1.0");
-                }
-            } else if(strncmp(full_command, "pid_cur ", 8) == 0) {
-                float p, i, d, ramp, limit;
-                int ret = sscanf(full_command + 8, "%f %f %f %f %f", &p, &i, &d, &ramp, &limit);
-                if(ret == 5) {
-                    DFOC_M0_SET_CURRENT_PID(p, i, d, ramp, limit);
-                } else {
-                    ESP_LOGI(TAG, "参数格式错误，正确格式: pid_cur P I D ramp limit");
-                    ESP_LOGI(TAG, "例如: pid_cur 1 100 0 100000 24");
-                }
-            } else if(strcmp(full_command, "pid_get") == 0 || strcmp(full_command, "pid") == 0) {
-                ESP_LOGI(TAG, "========== 当前PID参数 ==========");
-                ESP_LOGI(TAG, "角度环: P=%.4f, I=%.4f, D=%.4f, ramp=%.1f, limit=%.1f",
-                         angle_loop_M0.P, angle_loop_M0.I, angle_loop_M0.D,
-                         angle_loop_M0.output_ramp, angle_loop_M0.limit);
-                ESP_LOGI(TAG, "速度环: P=%.4f, I=%.4f, D=%.4f, ramp=%.1f, limit=%.1f",
-                         vel_loop_M0.P, vel_loop_M0.I, vel_loop_M0.D,
-                         vel_loop_M0.output_ramp, vel_loop_M0.limit);
-                ESP_LOGI(TAG, "电流环: P=%.4f, I=%.4f, D=%.4f, ramp=%.1f, limit=%.1f",
-                         current_loop_M0.P, current_loop_M0.I, current_loop_M0.D,
-                         current_loop_M0.output_ramp, current_loop_M0.limit);
-                ESP_LOGI(TAG, "=================================");
-            } else if(strncmp(full_command, "pos ", 4) == 0) {
-                float target_position = strtof(full_command + 4, NULL);
-                M0_target = target_position;
-                if(motor_stopped) { motor_stopped = 0; DFOC_enable(); }
-                ESP_LOGI(TAG, "目标位置设置为: %.2f", target_position);
-            } else if(strncmp(full_command, "vel ", 4) == 0) {
-                float target_speed = strtof(full_command + 4, NULL);
-                M0_target = target_speed;
-                if(motor_stopped) { motor_stopped = 0; DFOC_enable(); }
-                ESP_LOGI(TAG, "目标速度设置为: %.2f", target_speed);
-            } else if(strncmp(full_command, "cur ", 4) == 0) {
-                float target_current = strtof(full_command + 4, NULL);
-                M0_target = target_current;
-                if(motor_stopped) { motor_stopped = 0; DFOC_enable(); }
-                ESP_LOGI(TAG, "目标电流设置为: %.2f", target_current);
-            } else if(strcmp(full_command, "stop") == 0) {
-                M0_target = 0;
-                motor_stopped = 1;
-                angle_loop_M0.reset();
-                vel_loop_M0.reset();
-                current_loop_M0.reset();
-                DFOC_M0_setTorque(0);
-                DFOC_disable();
-                ESP_LOGI(TAG, "电机已停止");
-            } else if(strcmp(full_command, "mode") == 0) {
-                const char* mode_names[] = {"力矩模式(MODE_TORQUE)", "速度闭环(MODE_VELOCITY)",
-                                            "三环模式(MODE_POSITION_VELOCITY)", "力位模式(MODE_POSITION_TORQUE)"};
-                ESP_LOGI(TAG, "当前模式: %s", mode_names[current_mode]);
-            } else {
-                char* endptr;
-                float value = strtof(full_command, &endptr);
-                // 检查是否成功解析（endptr != full_command 表示至少解析了部分内容）
-                if(endptr != full_command) {
-                    M0_target = value;
-                    if(motor_stopped) { motor_stopped = 0; DFOC_enable(); }
-                    ESP_LOGI(TAG, "目标值设置为: %.2f (当前模式: %d)", value, current_mode);
-                }
-            }
+            processSerialCommandText(full_command);
 
             received_len = 0;
+        }
+    }
+}
+
+void processSerialCommandText(const char *full_command) {
+    if(full_command == NULL || full_command[0] == '\0') return;
+
+    if(strcmp(full_command, "help") == 0 || strcmp(full_command, "?") == 0) {
+        ESP_LOGI(TAG, "========== 串口命令列表 ==========");
+        ESP_LOGI(TAG, "help / ?            - 显示帮助信息");
+        ESP_LOGI(TAG, "mode <模式>         - 设置运行模式: torque(0)/velocity(1)/position(2)/ptorque(3)");
+        ESP_LOGI(TAG, "mode                - 查询当前运行模式");
+        ESP_LOGI(TAG, "pos <数值>          - 设置目标位置 (模式2/3)");
+        ESP_LOGI(TAG, "vel <数值>          - 设置目标速度 (模式1)");
+        ESP_LOGI(TAG, "cur <数值>          - 设置目标电流 (模式0)");
+        ESP_LOGI(TAG, "<数值>              - 直接设置目标值 (根据当前模式)");
+        ESP_LOGI(TAG, "pid / pid_get       - 查看当前PID参数");
+        ESP_LOGI(TAG, "pid_angle P I D ramp limit  - 设置角度环PID参数");
+        ESP_LOGI(TAG, "pid_vel P I D ramp limit    - 设置速度环PID参数");
+        ESP_LOGI(TAG, "pid_cur P I D ramp limit    - 设置电流环PID参数");
+        ESP_LOGI(TAG, "示例:");
+        ESP_LOGI(TAG, "  pid_angle 1 0 0 100000 200");
+        ESP_LOGI(TAG, "  pid_vel 0.01 0.01 0 1000 1.0");
+        ESP_LOGI(TAG, "  pid_cur 1 100 0 100000 24");
+        ESP_LOGI(TAG, "print on / off      - 开启/关闭状态信息打印");
+        ESP_LOGI(TAG, "print               - 查询当前打印状态");
+        ESP_LOGI(TAG, "stop                - 停止电机");
+        ESP_LOGI(TAG, "wifi                - 查询WiFi状态");
+        ESP_LOGI(TAG, "wifi on / off       - 开启/关闭WiFi");
+        ESP_LOGI(TAG, "ble                 - 查询BLE状态");
+        ESP_LOGI(TAG, "ble on / off        - 开启/关闭BLE");
+        ESP_LOGI(TAG, "==================================");
+    } else if(strncmp(full_command, "print", 5) == 0) {
+        char* arg = (char *)(full_command + 5);
+        while(*arg == ' ') arg++;
+        if(strcmp(arg, "on") == 0 || strcmp(arg, "1") == 0) {
+            setPrintEnable(1);
+        } else if(strcmp(arg, "off") == 0 || strcmp(arg, "0") == 0) {
+            setPrintEnable(0);
+        } else if(strcmp(arg, "") == 0) {
+            ESP_LOGI(TAG, "当前打印状态: %s", getPrintEnable() ? "开启" : "关闭");
+        } else {
+            ESP_LOGI(TAG, "未知参数，请使用: print on / print off / print");
+        }
+    } else if(strncmp(full_command, "mode ", 5) == 0) {
+        char* mode_str = (char *)(full_command + 5);
+        while(*mode_str == ' ') mode_str++;
+
+        if(strcmp(mode_str, "torque") == 0 || strcmp(mode_str, "0") == 0) {
+            current_mode = MODE_TORQUE;
+            ESP_LOGI(TAG, "模式切换为：力矩模式(MODE_TORQUE)");
+        } else if(strcmp(mode_str, "velocity") == 0 || strcmp(mode_str, "vel") == 0 || strcmp(mode_str, "1") == 0) {
+            current_mode = MODE_VELOCITY;
+            ESP_LOGI(TAG, "模式切换为：速度闭环(MODE_VELOCITY)");
+        } else if(strcmp(mode_str, "position") == 0 || strcmp(mode_str, "pos") == 0 || strcmp(mode_str, "2") == 0) {
+            current_mode = MODE_POSITION_VELOCITY;
+            ESP_LOGI(TAG, "模式切换为：三环模式(MODE_POSITION_VELOCITY)");
+        } else if(strcmp(mode_str, "ptorque") == 0 || strcmp(mode_str, "3") == 0) {
+            current_mode = MODE_POSITION_TORQUE;
+            ESP_LOGI(TAG, "模式切换为：力位模式(MODE_POSITION_TORQUE)");
+        } else {
+            ESP_LOGI(TAG, "未知模式，请使用: mode torque/velocity/position/ptorque");
+        }
+    } else if(strncmp(full_command, "pid_angle ", 10) == 0) {
+        float p, i, d, ramp, limit;
+        int ret = sscanf(full_command + 10, "%f %f %f %f %f", &p, &i, &d, &ramp, &limit);
+        if(ret == 5) {
+            DFOC_M0_SET_ANGLE_PID(p, i, d, ramp, limit);
+        } else {
+            ESP_LOGI(TAG, "参数格式错误，正确格式: pid_angle P I D ramp limit");
+            ESP_LOGI(TAG, "例如: pid_angle 1 0 0 100000 200");
+        }
+    } else if(strncmp(full_command, "pid_vel ", 8) == 0) {
+        float p, i, d, ramp, limit;
+        int ret = sscanf(full_command + 8, "%f %f %f %f %f", &p, &i, &d, &ramp, &limit);
+        if(ret == 5) {
+            DFOC_M0_SET_VEL_PID(p, i, d, ramp, limit);
+        } else {
+            ESP_LOGI(TAG, "参数格式错误，正确格式: pid_vel P I D ramp limit");
+            ESP_LOGI(TAG, "例如: pid_vel 0.01 0.01 0 1000 1.0");
+        }
+    } else if(strncmp(full_command, "pid_cur ", 8) == 0) {
+        float p, i, d, ramp, limit;
+        int ret = sscanf(full_command + 8, "%f %f %f %f %f", &p, &i, &d, &ramp, &limit);
+        if(ret == 5) {
+            DFOC_M0_SET_CURRENT_PID(p, i, d, ramp, limit);
+        } else {
+            ESP_LOGI(TAG, "参数格式错误，正确格式: pid_cur P I D ramp limit");
+            ESP_LOGI(TAG, "例如: pid_cur 1 100 0 100000 24");
+        }
+    } else if(strcmp(full_command, "pid_get") == 0 || strcmp(full_command, "pid") == 0) {
+        ESP_LOGI(TAG, "========== 当前PID参数 ==========");
+        ESP_LOGI(TAG, "角度环: P=%.4f, I=%.4f, D=%.4f, ramp=%.1f, limit=%.1f",
+                 angle_loop_M0.P, angle_loop_M0.I, angle_loop_M0.D,
+                 angle_loop_M0.output_ramp, angle_loop_M0.limit);
+        ESP_LOGI(TAG, "速度环: P=%.4f, I=%.4f, D=%.4f, ramp=%.1f, limit=%.1f",
+                 vel_loop_M0.P, vel_loop_M0.I, vel_loop_M0.D,
+                 vel_loop_M0.output_ramp, vel_loop_M0.limit);
+        ESP_LOGI(TAG, "电流环: P=%.4f, I=%.4f, D=%.4f, ramp=%.1f, limit=%.1f",
+                 current_loop_M0.P, current_loop_M0.I, current_loop_M0.D,
+                 current_loop_M0.output_ramp, current_loop_M0.limit);
+        ESP_LOGI(TAG, "=================================");
+    } else if(strncmp(full_command, "pos ", 4) == 0) {
+        float target_position = strtof(full_command + 4, NULL);
+        M0_target = target_position;
+        if(motor_stopped) { motor_stopped = 0; DFOC_enable(); }
+        ESP_LOGI(TAG, "目标位置设置为: %.2f", target_position);
+    } else if(strncmp(full_command, "vel ", 4) == 0) {
+        float target_speed = strtof(full_command + 4, NULL);
+        M0_target = target_speed;
+        if(motor_stopped) { motor_stopped = 0; DFOC_enable(); }
+        ESP_LOGI(TAG, "目标速度设置为: %.2f", target_speed);
+    } else if(strncmp(full_command, "cur ", 4) == 0) {
+        float target_current = strtof(full_command + 4, NULL);
+        M0_target = target_current;
+        if(motor_stopped) { motor_stopped = 0; DFOC_enable(); }
+        ESP_LOGI(TAG, "目标电流设置为: %.2f", target_current);
+    } else if(strcmp(full_command, "stop") == 0) {
+        M0_target = 0;
+        motor_stopped = 1;
+        angle_loop_M0.reset();
+        vel_loop_M0.reset();
+        current_loop_M0.reset();
+        DFOC_M0_setTorque(0);
+        DFOC_disable();
+        ESP_LOGI(TAG, "电机已停止");
+    } else if(strcmp(full_command, "mode") == 0) {
+        const char* mode_names[] = {"力矩模式(MODE_TORQUE)", "速度闭环(MODE_VELOCITY)",
+                                    "三环模式(MODE_POSITION_VELOCITY)", "力位模式(MODE_POSITION_TORQUE)"};
+        ESP_LOGI(TAG, "当前模式: %s", mode_names[current_mode]);
+    } else if(strcmp(full_command, "wifi") == 0) {
+        ESP_LOGI(TAG, "WiFi状态: %s", wifi_is_running() ? "运行中" : "已停止");
+    } else if(strcmp(full_command, "wifi on") == 0) {
+        wifi_control_start();
+    } else if(strcmp(full_command, "wifi off") == 0) {
+        wifi_control_stop();
+    } else if(strcmp(full_command, "ble") == 0) {
+        ESP_LOGI(TAG, "BLE状态: %s", ble_is_running() ? "运行中" : "已停止");
+    } else if(strcmp(full_command, "ble on") == 0) {
+        ble_control_start();
+    } else if(strcmp(full_command, "ble off") == 0) {
+        ble_control_stop();
+    } else {
+        char* endptr;
+        float value = strtof(full_command, &endptr);
+        if(endptr != full_command) {
+            M0_target = value;
+            if(motor_stopped) { motor_stopped = 0; DFOC_enable(); }
+            ESP_LOGI(TAG, "目标值设置为: %.2f (当前模式: %d)", value, current_mode);
         }
     }
 }

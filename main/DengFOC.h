@@ -64,14 +64,17 @@ void DFOC_M0_set_Force_Angle(float target);
 void runFOC(void);
 void processSerialCommand(void);
 
+// ==================== 命令解析（供BLE/串口共用） ====================
+void processSerialCommandText(const char *command);
+
 // ==================== 状态打印控制 ====================
 void setPrintEnable(int enable);
 int getPrintEnable(void);
 
 // ==================== 非阻塞串口打印 ====================
-// 使用方法: serialPrint("%f,%f,%f,%f\n", val1, val2, val3, val4);
-// 数据会写入环形缓冲区，由独立任务异步发送到串口，不会阻塞FOC控制
-void serialPrint(const char *format, ...);
+// core1只做队列写入(极快)，core0负责格式化+发送
+// 传入4个浮点数：电流, 角度, 速度, 目标值
+void async_print(float v1, float v2, float v3, float v4);
 
 // ==================== 内部函数 (供模块调用) ====================
 void M0_setPwm(float Ua, float Ub, float Uc);

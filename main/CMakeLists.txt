@@ -8,6 +8,8 @@ idf_component_register(
         "InlineCurrent.cpp" 
         "MXLEMMINGObserver.cpp" 
         "OneButton.cpp"
+        "ble_control.cpp"
+        "wifi_control.cpp"
         "main.cpp"
     INCLUDE_DIRS 
         "."
@@ -16,4 +18,8 @@ idf_component_register(
         esp_common
         esp_timer
         esp_adc
+        bt
+        nvs_flash
+        esp_wifi
+        esp_http_server
 )

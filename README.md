@@ -1,132 +1,236 @@
-# ESP32 MX FOC - 无刷电机矢量控制
+# ESP32 FOC 电机控制器
 
-基于 ESP32 + ESP-IDF 框架实现的无刷电机 FOC (Field Oriented Control) 矢量控制固件。
+基于 ESP32-WROOM-32D 的高性能无刷电机 FOC 控制器项目。
 
 ## 功能特性
 
-- **矢量控制 (FOC)**: 基于 SVPWM 的磁场定向控制
-- **三环控制**: 电流环、速度环、位置环（角度环）
-- **参数可调**: 通过串口命令实时调节 PID 参数
-- **模式切换**: 力矩模式 / 速度模式 / 三环模式 / 力位模式
-- **状态监控**: 实时电流、角度、速度、目标值打印
-- **上位机**: 配套 Python 图形化调试工具
+### 🎯 核心功能
+- **FOC 电机控制**：高性能无刷电机磁场定向控制
+- **双核隔离**：FOC控制与通信完全隔离，零干扰
+- **异步串口打印**：FreeRTOS队列传递，不阻塞FOC
+
+### 📡 三种通信方式
+
+| 方式 | 特点 |
+|-----|------|
+| **串口控制** | 异步非阻塞打印，命令响应 |
+| **BLE蓝牙** | 支持命令写入 + 状态Notify推送 |
+| **WiFi Web** | 热点模式，网页控制界面 |
+
+### 🔧 控制模式
+- **力矩模式 (MODE_TORQUE)**：直接控制电流
+- **速度闭环 (MODE_VELOCITY)**：速度PID控制
+- **三环模式 (MODE_POSITION_VELOCITY)**：位置+速度+电流三环控制
+- **力位模式 (MODE_POSITION_TORQUE)**：位置+电流控制
 
 ## 硬件配置
 
-| 项目 | 参数 |
-|------|------|
-| 主控 | ESP32 |
-| 驱动 | 三相半桥驱动（使能引脚兼容可配置） |
-| 采样 | 双电阻/单电阻电流采样 |
-| PWM频率 | 20 kHz（默认） |
+### 电机参数
+- 极对数：5
+- 定子电阻：0.275 Ω
+- 定子电感：0.0001 H
+- KV值：400
+- 电压限制：24.0 V
+- 电流限制：10.0 A
+
+### GPIO配置
+- PWM_A/B/C：GPIO 22, 25, 26
+- 电流采样：GPIO 34, 35
+- 使能引脚：GPIO 32, 33
+
+### 串口配置
+- UART_NUM_0
+- 波特率：115200
+- TX：GPIO 1
+- RX：GPIO 3
 
 ## 软件架构
 
+### 核心分配（双核隔离）
+
+| 核心 | 任务 | 优先级 |
+|-----|------|-------|
+| **Core 1** | FOC电机控制循环 | 高优先级 |
+| **Core 0** | BLE蓝牙 + WiFi Web + 异步串口打印 | 低优先级 |
+
+### 目录结构
+
 ```
-┌──────────────────────────────────────────┐
-│               main.cpp                  │  应用入口
-├──────────────────────────────────────────┤
-│           DengFOC.cpp/.h                │  FOC 核心控制
-├──────────────────────────────────────────┤
-│     hardware_config.cpp/.h              │  硬件配置（GPIO/PWM/ADC/UART）
-├──────────────────────────────────────────┤
-│       motor_config.cpp/.h               │  电机参数管理
-├──────────────────────────────────────────┤
-│           pid.cpp/.h                    │  PID 控制器
-├──────────────────────────────────────────┤
-│     lowpass_filter.cpp/.h               │  低通滤波器
-├──────────────────────────────────────────┤
-│     MXLEMMINGObserver.cpp/.h            │  观测器（角度/速度估算）
-├──────────────────────────────────────────┤
-│     InlineCurrent.cpp/.h                │  电流采样
-├──────────────────────────────────────────┤
-│         OneButton.cpp/.h                │  按键驱动（备用）
-└──────────────────────────────────────────┘
+main/
+├── DengFOC.cpp          # FOC核心控制逻辑
+├── DengFOC.h            # FOC头文件
+├── ble_control.cpp      # BLE蓝牙控制模块
+├── ble_control.h        # BLE头文件
+├── wifi_control.cpp     # WiFi Web控制模块
+├── wifi_control.h       # WiFi头文件
+├── hardware_config.cpp  # 硬件配置
+├── hardware_config.h    # 硬件配置头文件
+├── motor_config.cpp     # 电机参数配置
+├── motor_config.h       # 电机参数头文件
+├── MXLEMMINGObserver.cpp # 状态观测器
+├── MXLEMMINGObserver.h   # 状态观测器头文件
+├── main.cpp             # 主入口
+└── CMakeLists.txt       # CMake配置
 ```
+
+## 通信协议
+
+### 1. 串口控制
+
+#### 命令列表
+
+| 命令 | 说明 | 示例 |
+|-----|------|-----|
+| `help` / `?` | 显示帮助信息 | `help` |
+| `mode <模式>` | 设置运行模式 | `mode position` |
+| `mode` | 查询当前模式 | `mode` |
+| `pos <数值>` | 设置目标位置 | `pos 180` |
+| `vel <数值>` | 设置目标速度 | `vel 100` |
+| `cur <数值>` | 设置目标电流 | `cur 0.5` |
+| `<数值>` | 直接设置目标值 | `100` |
+| `pid` / `pid_get` | 查看PID参数 | `pid` |
+| `pid_angle P I D ramp limit` | 设置角度环PID | `pid_angle 1 0 0 100000 200` |
+| `pid_vel P I D ramp limit` | 设置速度环PID | `pid_vel 0.01 0.01 0 1000 1.0` |
+| `pid_cur P I D ramp limit` | 设置电流环PID | `pid_cur 1 100 0 100000 24` |
+| `print on` / `print off` | 开启/关闭状态打印 | `print on` |
+| `print` | 查询打印状态 | `print` |
+| `stop` | 停止电机 | `stop` |
+| `wifi` | 查询WiFi状态 | `wifi` |
+| `wifi on` / `wifi off` | 开启/关闭WiFi | `wifi on` |
+| `ble` | 查询BLE状态 | `ble` |
+| `ble on` / `ble off` | 开启/关闭BLE | `ble on` |
+
+#### 状态输出格式
+```
+电流,角度,速度,目标值
+例如: 0.50,90.00,100.00,180.00
+```
+
+### 2. BLE蓝牙控制
+
+#### 设备信息
+- **设备名称**：`ESP_FOC_Motor`
+- **Service UUID**：`0x00FF`
+- **CMD特征值 (Write)**：`0xFF01` - 接收控制命令
+- **STATUS特征值 (Read/Notify)**：`0xFF02` - 状态反馈
+
+#### 使用方法
+1. 使用 nRF Connect 或 BLE Scanner 扫描并连接设备
+2. 向特征值 `0xFF01` 写入命令文本
+3. 订阅特征值 `0xFF02` 接收状态推送
+
+#### 命令格式
+与串口命令格式相同，例如：
+- `pos 180`
+- `vel 100`
+- `mode position`
+
+### 3. WiFi Web控制
+
+#### WiFi配置
+- **热点名称**：`ESP_FOC_Motor`
+- **密码**：`12345678`
+- **访问地址**：`http://192.168.4.1`
+
+#### 功能
+- 实时状态显示（电流/角度/速度/目标）
+- 模式切换按钮（力矩/速度/位置/力位）
+- 目标值输入框 + 滑块控制
+- 停止电机按钮
+- PID参数查看
+- 打印开关控制
 
 ## 编译与烧录
 
-### 前置条件
+### 环境要求
+- ESP-IDF v5.3
+- Python 3.11+
+- CMake 3.24+
 
-- [ESP-IDF v5.x](https://docs.espressif.com/projects/esp-idf/)
-- Python 3.7+
-- CMake / Ninja
-
-### 编译
-
+### 编译命令
 ```bash
+cd ESP_MX_FOC
 idf.py build
 ```
 
-### 烧录
-
+### 烧录命令
 ```bash
-idf.py flash monitor
+idf.py flash
 ```
 
-## 串口命令
-
-连接到串口监视器（默认波特率 115200）后可使用以下命令：
-
-| 命令 | 说明 | 示例 |
-|------|------|------|
-| `help` | 显示帮助 | `help` |
-| `mode <0-3>` | 切换运行模式 | `mode 2` |
-| `pos <值>` | 设置目标位置（度） | `pos 180` |
-| `vel <值>` | 设置目标速度 | `vel 50` |
-| `cur <值>` | 设置目标电流 | `cur 1.5` |
-| `<数值>` | 根据当前模式设置目标 | `100` |
-| `pid_angle P I D ramp limit` | 设置角度环 PID | `pid_angle 1 0 0 100000 200` |
-| `pid_vel P I D ramp limit` | 设置速度环 PID | `pid_vel 0.2 0 0 100000 12` |
-| `pid_cur P I D ramp limit` | 设置电流环 PID | `pid_cur 1 100 0 100000 24` |
-| `pid` 或 `pid_get` | 查询当前 PID 参数 | `pid` |
-| `print on/off` | 开关状态信息打印 | `print off` |
-| `stop` | 停止电机 | `stop` |
-
-### 运行模式说明
-
-| 模式编号 | 名称 | 说明 |
-|---------|------|------|
-| 0 | 力矩模式 | 直接输出给定电流/力矩 |
-| 1 | 速度闭环 | 速度环 + 电流环 |
-| 2 | 三环模式 | 位置环 + 速度环 + 电流环（推荐） |
-| 3 | 力位模式 | 位置环 + 电流环 |
-
-## 上位机调试工具
-
-位于 `tools/` 目录，提供图形化界面进行参数调试：
-
+### 查看串口日志
 ```bash
-cd tools
-pip install pyserial matplotlib numpy
-python motor_debugger.py
+idf.py monitor
 ```
 
-或直接双击 `启动调试工具.bat`（Windows）。
+## PID参数说明
 
-## 目录结构
+### 三环结构
+1. **角度环**：位置控制，输出速度指令
+2. **速度环**：速度控制，输出电流指令  
+3. **电流环**：电流控制，输出PWM占空比
 
+### 默认参数
+| 环 | P | I | D | ramp | limit |
+|---|---|---|---|-----|------|
+| 角度环 | 1.0 | 0.0 | 0.0 | 100000 | 200 |
+| 速度环 | 0.01 | 0.01 | 0.0 | 1000 | 1.0 |
+| 电流环 | 1.0 | 100.0 | 0.0 | 100000 | 24 |
+
+## 注意事项
+
+1. **电源要求**：建议使用 12-24V 直流电源，电流能力≥10A
+2. **散热**：高电流运行时注意散热
+3. **校准**：首次使用前确保电流偏置校准完成
+4. **安全**：运行时避免接触电机旋转部分
+5. **蓝牙/WiFi共存**：两者共享射频，同时使用可能影响性能
+
+## 故障排除
+
+### 常见问题
+
+| 问题 | 可能原因 | 解决方案 |
+|-----|---------|---------|
+| 电机不转 | 未使能/无目标值 | 发送目标值命令 |
+| 电机抖动 | PID参数不当 | 调整PID参数 |
+| 蓝牙搜索不到 | BLE未开启 | 发送 `ble on` |
+| WiFi连接失败 | 热点未启动 | 发送 `wifi on` |
+| 串口无响应 | 波特率不匹配 | 确认115200波特率 |
+
+### 启动日志检查
+正常启动应看到：
 ```
-ESP_MX_FOC/
-├── main/                     # 核心源代码
-│   ├── DengFOC.cpp/.h        # FOC 控制核心
-│   ├── hardware_config.cpp/.h # 硬件配置
-│   ├── motor_config.cpp/.h   # 电机参数
-│   ├── pid.cpp/.h            # PID 控制器
-│   ├── lowpass_filter.cpp/.h # 低通滤波
-│   ├── MXLEMMINGObserver.cpp/.h # 观测器
-│   ├── InlineCurrent.cpp/.h  # 电流采样
-│   ├── main.cpp              # 入口
-│   └── CMakeLists.txt
-├── tools/                    # 上位机工具
-│   ├── motor_debugger.py     # 调试程序
-│   └── 启动调试工具.bat      # 启动脚本（Windows）
-├── CMakeLists.txt            # 工程配置
-├── sdkconfig                 # ESP-IDF 配置
-├── sdkconfig.defaults        # 默认配置
-└── README.md                 # 本文件
+I (xxx) DengFOC: FOC硬件初始化完成
+I (xxx) CurrSense: 校准完成
+I (xxx) DengFOC: M0 零角度：0.000000
+I (xxx) BLE_CONTROL: BLE广播已启动成功!
+I (xxx) WIFI_CONTROL: WiFi Web控制已就绪
+I (xxx) main: FOC任务已在核心1启动
 ```
+
+## 版本历史
+
+### v1.0
+- 基础FOC控制实现
+- 串口命令控制
+- 三环PID控制
+
+### v1.1
+- 添加BLE蓝牙控制
+- 添加WiFi Web控制
+- 双核隔离架构
+- 异步串口打印
+
+### v1.2
+- WiFi/BLE开启/关闭控制
+- Web命令URL解码修复
+- 状态主动推送（BLE Notify）
 
 ## 许可证
 
-本项目代码仅供学习和研究使用。
+MIT License
+
+---
+
+**开发团队**: Deng FOC Team
+**联系邮箱**: dengfoc@example.com
